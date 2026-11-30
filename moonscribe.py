@@ -18,6 +18,7 @@ import math
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 
@@ -39,9 +40,14 @@ from PyQt6.QtCore import (
     QEvent,
     QIODevice,
     QMarginsF,
+    QMimeData,
+    QModelIndex,
+    QPoint,
     QPointF,
+    QRect,
     QRectF,
     QSettings,
+    QSortFilterProxyModel,
     QSize,
     QSizeF,
     QStandardPaths,
@@ -55,7 +61,9 @@ from PyQt6.QtGui import (
     QActionGroup,
     QBrush,
     QColor,
+    QConicalGradient,
     QDesktopServices,
+    QDrag,
     QFont,
     QFontDatabase,
     QFontMetricsF,
@@ -86,8 +94,9 @@ from PyQt6.QtGui import (
     QTextTableFormat,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
-    QColorDialog,
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -96,6 +105,9 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLayout,
+    QLineEdit,
+    QListView,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -103,8 +115,8 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QStyle,
     QStyledItemDelegate,
-    QTabBar,
     QTabWidget,
     QTextEdit,
     QToolBar,
@@ -150,7 +162,7 @@ ICON_PNG = resource_path("Icon-MoonScribe.png")
 # quietly asks GitHub's public API for the latest release and, if it's newer,
 # shows a gentle in-app notice pointing at the releases page.  Bump APP_VERSION
 # on every release so older copies out in the wild know they're behind.
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = "QueenMermaidCat/MoonScribe"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -250,7 +262,8 @@ def caret_icon(color):
     return qss_path
 
 # Emoji ordered by theme (see MOONSCRIBE_SPEC.md):
-# magical/mystical, gems, moons, battle, mythical creatures, weather, animals, nature.
+# magical/mystical, gems, moons, battle, mythical creatures, weather, animals,
+# nature, holiday/seasonal.
 EMOJIS = [
     # Magical / mystical (incl. cosmic)
     "🔮", "🧿", "🕯️", "⚗️",
@@ -296,6 +309,16 @@ EMOJIS = [
     # Animals — bugs & minibeasts
     "🐌", "🦋", "🐛", "🐜", "🐝", "🐞", "🦗",
     "🕷️", "🕸️", "🦂", "🦟", "🦠", "🐾",
+    # Holiday / seasonal — winter & Christmas
+    "🎄", "🎅", "🤶", "🎁", "🔔", "⛄", "🛷", "🧦", "🧣", "🧤", "⛸️",
+    # Holiday / seasonal — Hanukkah, Diwali & lanterns
+    "🕎", "🪔", "🏮", "🧧",
+    # Holiday / seasonal — celebration & New Year
+    "🎆", "🎇", "🧨", "🎉", "🎊", "🥂", "🍾", "🥳",
+    # Holiday / seasonal — Halloween & spooky
+    "🎃", "👻", "💀", "☠️", "⚰️", "🧟", "🍬",
+    # Holiday / seasonal — autumn, Thanksgiving & spring
+    "🍂", "🌽", "🥧", "🥚",
     # Objects (at the very end)
     "📜", "📖", "🗝️",
 ]
@@ -421,16 +444,41 @@ THEMES = {
     },
 }
 
+# Column dividers default to a theme's glyph colour and follow theme changes.
+# A user who picks their own column colour should keep it — so theme-recolouring
+# only touches dividers still showing one of these theme defaults (compared by
+# RGB, since saved HTML drops the alpha the live dividers use).
+_THEME_GLYPH_RGBS = {
+    (QColor(t["glyph_fg"]).red(), QColor(t["glyph_fg"]).green(), QColor(t["glyph_fg"]).blue())
+    for t in THEMES.values()
+}
+
 
 # Swatches shown in the colour buttons' dropdown palette (6 per row).
-COLOR_PALETTE = [
-    "#000000", "#444444", "#888888", "#BBBBBB", "#EEEEEE", "#FFFFFF",
-    "#E53935", "#F4511E", "#FB8C00", "#FDD835", "#C0CA33", "#7CB342",
-    "#43A047", "#00897B", "#00ACC1", "#1E88E5", "#3949AB", "#8E24AA",
-    "#A64D79", "#D81B60", "#EC407A", "#F48FB1", "#B39DDB", "#80CBC4",
-    "#B71C1C", "#E65100", "#33691E", "#004D40", "#1A237E", "#4A148C",
-    "#FFCDD2", "#FFE0B2", "#DCEDC8", "#B2EBF2", "#C5CAE9", "#E1BEE7",
-]
+def _build_color_palette():
+    """A tasteful grid of swatches: a greyscale column plus vivid hues laid out
+    in light->dark tiers, so the common 'main' colours are visible at a glance.
+    Row-major, COLOR_PALETTE_COLS per row."""
+    greys = ["#FFFFFF", "#CCCCCC", "#999999", "#666666", "#333333", "#000000"]
+    hues = [0, 20, 40, 90, 140, 165, 190, 215, 250, 280, 320]  # degrees
+    tiers = [  # (saturation, value) from light tints down to dark shades
+        (0.25, 1.00),
+        (0.50, 1.00),
+        (0.80, 0.96),
+        (1.00, 0.82),
+        (1.00, 0.58),
+        (1.00, 0.38),
+    ]
+    palette = []
+    for row, (s, v) in enumerate(tiers):
+        palette.append(greys[row])
+        for hue in hues:
+            palette.append(QColor.fromHsvF((hue % 360) / 360.0, s, v).name().upper())
+    return palette
+
+
+COLOR_PALETTE_COLS = 12
+COLOR_PALETTE = _build_color_palette()
 
 
 class HorizontalScrollArea(QScrollArea):
@@ -442,6 +490,473 @@ class HorizontalScrollArea(QScrollArea):
         delta = event.angleDelta().y() or event.angleDelta().x()
         bar.setValue(bar.value() - delta)
         event.accept()
+
+
+class ColorWheel(QWidget):
+    """A round hue ring with an inner saturation/value square.
+
+    Drag on the outer ring to choose a hue; drag in the inner square to choose
+    saturation (left->right) and brightness (top->bottom).  Emits colorChanged
+    on every change.  Both round *and* precise — the ring is pretty, the square
+    makes it easy to land an exact shade.
+    """
+
+    colorChanged = pyqtSignal(QColor)
+
+    def __init__(self, parent=None, diameter=210):
+        super().__init__(parent)
+        self._d = diameter
+        self.setFixedSize(diameter, diameter)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._h = 0.0  # hue 0..1
+        self._s = 1.0  # saturation 0..1
+        self._v = 1.0  # value/brightness 0..1
+        self._drag = None  # 'ring' | 'square' | None
+        self._ring = max(16, diameter // 9)  # ring thickness
+
+    # -- geometry --
+    def _center(self):
+        return QPointF(self._d / 2, self._d / 2)
+
+    def _radii(self):
+        outer = self._d / 2 - 2
+        return outer, outer - self._ring
+
+    def _square_rect(self):
+        _, inner = self._radii()
+        side = inner * math.sqrt(2) - 4  # largest square that fits the inner circle
+        c = self._center()
+        return QRectF(c.x() - side / 2, c.y() - side / 2, side, side)
+
+    # -- colour --
+    def color(self):
+        return QColor.fromHsvF(self._h, self._s, self._v)
+
+    def setColor(self, color):
+        if color is None or not color.isValid():
+            return
+        h, s, v, _ = color.getHsvF()
+        if h < 0:  # greys have no hue — keep the ring where it is
+            h = self._h
+        self._h, self._s, self._v = h, s, v
+        self.update()
+
+    # -- painting --
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = self._center()
+        outer, inner = self._radii()
+        mid = (outer + inner) / 2
+
+        grad = QConicalGradient(c, 0)
+        for i in range(7):
+            t = i / 6
+            grad.setColorAt(min(t, 0.999999), QColor.fromHsvF(t % 1.0, 1.0, 1.0))
+        p.setPen(QPen(QBrush(grad), self._ring))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(c, mid, mid)
+
+        sq = self._square_rect()
+        base = QColor.fromHsvF(self._h, 1.0, 1.0)
+        hgrad = QLinearGradient(sq.topLeft(), sq.topRight())
+        hgrad.setColorAt(0.0, QColor("#ffffff"))
+        hgrad.setColorAt(1.0, base)
+        p.fillRect(sq, QBrush(hgrad))
+        vgrad = QLinearGradient(sq.topLeft(), sq.bottomLeft())
+        vgrad.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vgrad.setColorAt(1.0, QColor(0, 0, 0, 255))
+        p.fillRect(sq, QBrush(vgrad))
+
+        ang = math.radians(self._h * 360.0)
+        self._marker(p, QPointF(c.x() + mid * math.cos(ang), c.y() - mid * math.sin(ang)), 7)
+        self._marker(p, QPointF(sq.left() + self._s * sq.width(),
+                                sq.top() + (1 - self._v) * sq.height()), 6)
+        p.end()
+
+    def _marker(self, p, pos, r):
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 180), 3))
+        p.drawEllipse(pos, r, r)
+        p.setPen(QPen(QColor(255, 255, 255, 235), 1.5))
+        p.drawEllipse(pos, r, r)
+
+    # -- interaction --
+    def mousePressEvent(self, event):
+        self._handle(event.position(), press=True)
+
+    def mouseMoveEvent(self, event):
+        if self._drag:
+            self._handle(event.position(), press=False)
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+    def _handle(self, pos, press):
+        c = self._center()
+        dx, dy = pos.x() - c.x(), pos.y() - c.y()
+        dist = math.hypot(dx, dy)
+        outer, inner = self._radii()
+        sq = self._square_rect()
+        if press:
+            if inner <= dist <= outer + 2:
+                self._drag = "ring"
+            elif sq.contains(pos) or dist < inner:
+                self._drag = "square"
+            else:
+                self._drag = "ring"
+        if self._drag == "ring":
+            self._h = (math.degrees(math.atan2(-dy, dx)) % 360.0) / 360.0
+            # A hue is invisible on a near-grey (or near-black) colour, so the
+            # ring would seem to do nothing.  Give it life so picking a hue
+            # actually shows that colour — people can still soften it in the square.
+            if self._s < 0.1:
+                self._s = 1.0
+            if self._v < 0.1:
+                self._v = 1.0
+        elif self._drag == "square":
+            self._s = min(1.0, max(0.0, (pos.x() - sq.left()) / sq.width()))
+            self._v = min(1.0, max(0.0, 1 - (pos.y() - sq.top()) / sq.height()))
+        self.update()
+        self.colorChanged.emit(self.color())
+
+
+class ColorPickerDialog(QDialog):
+    """MoonScribe's own themed colour picker: quick swatches + a round hue ring
+    with an inner square + a hex box + recent colours.  Reused by every picker
+    (text, highlight, column colour), in place of the stock system dialog."""
+
+    def __init__(self, parent, title, theme, initial, swatches, recents):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self._color = QColor(initial) if initial and initial.isValid() else QColor("#000000")
+        self.setStyleSheet(
+            f"QDialog {{ background: {theme['chrome_bottom']}; }}"
+            f"QLabel {{ color: {theme['chrome_fg']}; background: transparent; }}"
+            f"QLabel#cpSection {{ color: {theme['muted']}; font-weight: bold; }}"
+            f"QLineEdit {{ background: {theme['surface']}; color: {theme['chrome_fg']};"
+            f" border: 1px solid {theme['border']}; border-radius: 6px; padding: 4px 6px; }}"
+            f"QPushButton {{ background: {theme['surface']}; color: {theme['chrome_fg']};"
+            f" border: 1px solid {theme['border']}; border-radius: 6px; padding: 5px 16px; }}"
+            f"QPushButton:hover {{ background: {theme['button_hover']}; }}"
+        )
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        self._wheel = ColorWheel(self, diameter=210)
+        self._wheel.setColor(self._color)
+        self._wheel.colorChanged.connect(self._on_wheel)
+        top.addWidget(self._wheel)
+
+        side = QVBoxLayout()
+        side.setSpacing(10)
+        self._preview = QFrame()
+        self._preview.setObjectName("cpPreview")
+        self._preview.setFixedSize(156, 48)
+        side.addWidget(self._preview)
+
+        hexrow = QHBoxLayout()
+        hexrow.setSpacing(6)
+        hexrow.addWidget(QLabel("Hex"))
+        self._hex = QLineEdit()
+        self._hex.setMaxLength(7)
+        self._hex.setFixedWidth(104)
+        self._hex.editingFinished.connect(self._on_hex)
+        hexrow.addWidget(self._hex)
+        hexrow.addStretch(1)
+        side.addLayout(hexrow)
+
+        if recents:
+            lab = QLabel("Recent")
+            lab.setObjectName("cpSection")
+            side.addWidget(lab)
+            side.addLayout(self._swatch_grid(recents[:16], cols=8, size=20))
+        side.addStretch(1)
+        top.addLayout(side)
+        outer.addLayout(top)
+
+        lab = QLabel("Palette")
+        lab.setObjectName("cpSection")
+        outer.addWidget(lab)
+        outer.addLayout(self._swatch_grid(swatches, cols=COLOR_PALETTE_COLS, size=18))
+
+        btnrow = QHBoxLayout()
+        btnrow.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("OK")
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        btnrow.addWidget(cancel)
+        btnrow.addWidget(ok)
+        outer.addLayout(btnrow)
+
+        self._sync(self._color)
+
+    def _swatch_grid(self, colors, cols, size):
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        grid.setContentsMargins(0, 0, 0, 0)
+        for i, hexc in enumerate(colors):
+            b = QToolButton()
+            b.setFixedSize(size, size)
+            b.setToolTip(hexc)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                f"QToolButton {{ background: {hexc};"
+                " border: 1px solid rgba(130,130,130,0.5); border-radius: 4px; }"
+                "QToolButton:hover { border: 2px solid #ffffff; }"
+            )
+            b.clicked.connect(lambda _=False, c=hexc: self._pick(QColor(c)))
+            grid.addWidget(b, i // cols, i % cols)
+        return grid
+
+    def _pick(self, color):
+        self._wheel.setColor(color)
+        self._sync(color)
+
+    def _on_wheel(self, color):
+        self._sync(color)
+
+    def _on_hex(self):
+        text = self._hex.text().strip()
+        if text and not text.startswith("#"):
+            text = "#" + text
+        c = QColor(text)
+        if c.isValid():
+            self._wheel.setColor(c)
+            self._sync(c)
+        else:
+            self._hex.setText(self._color.name().upper())
+
+    def _sync(self, color):
+        # Keep the swatch preview AND the hex box in step with the colour at all
+        # times.  (The hex box must never lag: it keeps focus while the wheel is
+        # dragged, and its editingFinished on OK would otherwise write a stale
+        # value back over the colour the user just picked.)
+        self._color = QColor(color)
+        self._preview.setStyleSheet(
+            f"#cpPreview {{ background: {color.name()};"
+            " border: 1px solid rgba(130,130,130,0.6); border-radius: 8px; }"
+        )
+        if self._hex.text().upper() != color.name().upper():
+            self._hex.setText(color.name().upper())
+
+    def selected_color(self):
+        return self._color
+
+    @staticmethod
+    def get_color(parent, title, theme, initial, swatches, recents):
+        dlg = ColorPickerDialog(parent, title, theme, initial, swatches, recents)
+        if dlg.exec():
+            return dlg.selected_color()
+        return QColor()  # invalid == cancelled
+
+
+class FlowLayout(QLayout):
+    """A layout that lays its items left-to-right and wraps onto new rows when
+    it runs out of width — so the tab strip can stack tabs instead of scrolling."""
+
+    def __init__(self, parent=None, margin=2, hspacing=4, vspacing=4):
+        super().__init__(parent)
+        self._items = []
+        self._hspace = hspacing
+        self._vspace = vspacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect, test_only):
+        m = self.contentsMargins()
+        x = rect.x() + m.left()
+        y = rect.y() + m.top()
+        right = rect.right() - m.right()
+        line_h = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            w, h = hint.width(), hint.height()
+            if x + w > right and line_h > 0:  # wrap to next row
+                x = rect.x() + m.left()
+                y = y + line_h + self._vspace
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = x + w + self._hspace
+            line_h = max(line_h, h)
+        return y + line_h + m.bottom() - rect.y()
+
+
+_TAB_MIME = "application/x-moonscribe-tab"
+
+
+class _TabChip(QWidget):
+    """One wrapping-tab button: a label plus a × close, draggable to reorder.
+
+    Thin on purpose — it calls back into the owning MoonScribe for selecting,
+    closing, renaming and reordering, keeping all tab logic in one place.
+    """
+
+    def __init__(self, owner, editor):
+        super().__init__()
+        self._owner = owner
+        self.editor = editor
+        self._press = None
+        self._dragging = False
+        self.setObjectName("tabChip")
+        # A plain QWidget ignores a stylesheet background/border unless told to
+        # paint a styled background — without this the chip's pill never drew.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAcceptDrops(True)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(11, 4, 6, 4)
+        lay.setSpacing(6)
+        self._label = QLabel()
+        self._label.setObjectName("tabChipLabel")
+        lay.addWidget(self._label)
+        self._close = QToolButton()
+        self._close.setObjectName("tabClose")
+        self._close.setAutoRaise(True)
+        self._close.setFixedSize(16, 16)
+        self._close.setIconSize(QSize(10, 10))
+        self._close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close.setToolTip("Close tab")
+        self._close.clicked.connect(
+            lambda: self._owner._close_tab(self._owner.tabs.indexOf(self.editor))
+        )
+        lay.addWidget(self._close)
+
+    def set_text(self, text):
+        self._label.setText(text)
+
+    def set_close_icon(self, icon):
+        self._close.setIcon(icon)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press = event.position().toPoint()
+            self._dragging = False
+
+    def mouseMoveEvent(self, event):
+        if self._press is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        if (event.position().toPoint() - self._press).manhattanLength() < QApplication.startDragDistance():
+            return
+        self._dragging = True
+        self._owner._tab_drag_source = self
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(_TAB_MIME, b"1")
+        drag.setMimeData(mime)
+        drag.setPixmap(self.grab())
+        drag.exec(Qt.DropAction.MoveAction)
+        self._press = None
+        self._dragging = False
+
+    def mouseReleaseEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self._press is not None and not self._dragging):
+            self._owner.tabs.setCurrentIndex(self._owner.tabs.indexOf(self.editor))
+        self._press = None
+        self._dragging = False
+
+    def contextMenuEvent(self, event):
+        self._owner._tab_chip_context(self, event.globalPos())
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(_TAB_MIME):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(_TAB_MIME):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        src = getattr(self._owner, "_tab_drag_source", None)
+        if src is not None and src is not self:
+            after = event.position().x() > self.width() / 2
+            self._owner._reorder_tab(src.editor, self.editor, after)
+        event.acceptProposedAction()
+
+
+class _TabStrip(QWidget):
+    """Hosts the tab chips in a wrapping FlowLayout and reports its own height so
+    the row(s) of tabs push the editor down instead of scrolling off sideways."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self._owner = owner
+        self.setObjectName("tabStrip")
+        # Transparent so the window's themed backdrop shows through, like the
+        # emoji/glyph strips (the chips carry their own surface colour).  A
+        # themed bottom border (set in _apply_theme) divides the tabs from the
+        # writing area.  WA_StyledBackground lets that border actually paint.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("#tabStrip { background: transparent; }")
+        self.flow = FlowLayout(self, margin=4, hspacing=5, vspacing=5)
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setAcceptDrops(True)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self.flow.heightForWidth(width)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(_TAB_MIME):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(_TAB_MIME):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        # Dropped on empty space (not on a chip) → move the tab to the end.
+        src = getattr(self._owner, "_tab_drag_source", None)
+        if src is not None:
+            self._owner._reorder_tab(src.editor, None, True)
+        event.acceptProposedAction()
 
 
 def image_to_html(image, max_width=620):
@@ -806,116 +1321,913 @@ class BrandingLabel(QWidget):
         painter.drawPath(outer.subtracted(inner))
 
 
-class _FontListDelegate(QStyledItemDelegate):
-    """Keeps the dropdown rows evenly spaced and draws real section dividers.
+# Font model roles shared by the chooser's list, delegate, and filtering.
+_FONT_FAMILY_ROLE = Qt.ItemDataRole.UserRole
+_FONT_FAV_ROLE = Qt.ItemDataRole.UserRole + 1
 
-    Preview faces vary wildly in height, so without a fixed size hint the rows
-    bunch up unevenly once favorites/recents are added.  Separator rows carry no
-    text — this delegate paints a thin line for them instead of a blank gap.
-    """
 
-    _SEP_ROLE = Qt.ItemDataRole.AccessibleDescriptionRole
+_FONT_MONO_ROLE = Qt.ItemDataRole.UserRole + 2
+
+
+def _custom_fonts_dir():
+    """Where imported (.ttf/.otf) fonts are copied so they persist & reload."""
+    base = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.AppDataLocation
+    )
+    path = os.path.join(base, "fonts")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+class _FontRowDelegate(QStyledItemDelegate):
+    """Paints a font-chooser row: a rounded pill, the name in its own face, and
+    a ★ on the right (gold = favorite)."""
+
+    STAR_W = 36
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._fg = "#e2e2ea"
+        self._sel_bg = "#6a53a6"
+        self._sel_fg = "#ffffff"
+        self._hover_bg = "#3a2f5c"
+        self._row_bg = "#1e1e28"
+
+    def set_theme(self, fg, sel_bg, sel_fg, hover_bg, row_bg):
+        self._fg, self._sel_bg, self._sel_fg = fg, sel_bg, sel_fg
+        self._hover_bg, self._row_bg = hover_bg, row_bg
+
+    PREVIEW_PX = 21  # target preview size; scaled down per font so nothing clips
 
     def sizeHint(self, option, index):
-        if index.data(self._SEP_ROLE) == "separator":
-            return QSize(0, 9)
-        return QSize(0, 26)
+        return QSize(0, 52)
 
     def paint(self, painter, option, index):
-        if index.data(self._SEP_ROLE) == "separator":
-            painter.save()
-            mid = option.rect.center().y()
-            painter.setPen(QPen(QColor("#3a2c63")))
-            painter.drawLine(option.rect.left() + 10, mid, option.rect.right() - 10, mid)
-            painter.restore()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        bg = self._sel_bg if selected else (self._hover_bg if hover else self._row_bg)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(bg))
+        painter.drawRoundedRect(QRectF(r.adjusted(3, 3, -3, -3)), 8, 8)
+        # font name, previewed in its own face, large but scaled to never clip
+        text_rect = r.adjusted(18, 0, -self.STAR_W, 0)
+        painter.setPen(QColor(self._sel_fg if selected else self._fg))
+        preview = index.data(Qt.ItemDataRole.FontRole)
+        font = QFont(preview) if preview is not None else QFont()
+        font.setPixelSize(self.PREVIEW_PX)
+        avail = r.height() - 14  # leave vertical breathing room
+        fm = QFontMetricsF(font)
+        if fm.height() > avail:  # tall script/decorative face — shrink to fit
+            font.setPixelSize(max(12, int(self.PREVIEW_PX * avail / fm.height())))
+            fm = QFontMetricsF(font)
+        painter.setFont(font)
+        name = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            fm.elidedText(name, Qt.TextElideMode.ElideRight, text_rect.width()),
+        )
+        # favorite star
+        is_fav = bool(index.data(_FONT_FAV_ROLE))
+        star_font = QFont()
+        star_font.setPointSize(12)
+        painter.setFont(star_font)
+        painter.setPen(QColor("#e8c06a") if is_fav else QColor("#8a8a98"))
+        star_rect = QRect(r.right() - self.STAR_W, r.top(), self.STAR_W, r.height())
+        painter.drawText(star_rect, Qt.AlignmentFlag.AlignCenter,
+                         "\N{BLACK STAR}" if is_fav else "\N{WHITE STAR}")
+        painter.restore()
+
+
+class _FontListView(QListView):
+    """The chooser's right-hand font list.  Splits a click into 'toggle the
+    star' (right edge) vs 'pick this font', and surfaces right-click."""
+
+    starClicked = pyqtSignal(QModelIndex)
+    rowPicked = pyqtSignal(QModelIndex)
+    rowContext = pyqtSignal(QModelIndex, QPoint)
+
+    def mouseReleaseEvent(self, event):
+        idx = self.indexAt(event.position().toPoint())
+        if idx.isValid() and event.button() == Qt.MouseButton.LeftButton:
+            if event.position().toPoint().x() >= self.viewport().width() - _FontRowDelegate.STAR_W:
+                self.starClicked.emit(idx)
+                return
+            self.rowPicked.emit(idx)
             return
-        super().paint(painter, option, index)
+        super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event):
+        idx = self.indexAt(event.pos())
+        if idx.isValid():
+            self.rowContext.emit(idx, event.globalPos())
 
 
-class FontPickerComboBox(QComboBox):
-    """Font selector grouped into ★ Favorites, Recently Used, and All Fonts.
+class _FontFilterProxy(QSortFilterProxyModel):
+    def __init__(self, chooser):
+        super().__init__(chooser)
+        self._chooser = chooser
 
-    Section titles are non-selectable header rows; each real entry previews in
-    its own font and carries the family name in UserRole.  Emits fontSelected
-    only for genuine user picks (not programmatic sync).
-    """
+    def filterAcceptsRow(self, row, parent):
+        idx = self.sourceModel().index(row, 0)
+        return self._chooser._accepts(idx)
+
+    def lessThan(self, left, right):
+        c = self._chooser
+        lf = self.sourceModel().data(left, _FONT_FAMILY_ROLE) or ""
+        rf = self.sourceModel().data(right, _FONT_FAMILY_ROLE) or ""
+        # Recent defaults to most-recently-used order; everything else is A–Z.
+        if c._filter == ("recent",) and c._sort_mode == "smart":
+            order = c._recent_order()
+            return order.get(lf, 1 << 30) < order.get(rf, 1 << 30)
+        return lf.lower() < rf.lower()
+
+
+class _CollectionTile(QFrame):
+    """A compact rounded collection tile: icon · name · count (count right)."""
+
+    clicked = pyqtSignal()
+    context = pyqtSignal(QPoint)
+
+    def __init__(self, name, count, icon, show_count=True, chevron=False, max_name_w=None):
+        super().__init__()
+        self.setObjectName("fontTile")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(name)  # full name on hover (names may be truncated)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 7, 12, 7)
+        lay.setSpacing(8)
+        ic = QLabel()
+        ic.setPixmap(icon.pixmap(15, 15))
+        nm = QLabel(name)
+        nm.setObjectName("fontTileName")
+        if max_name_w is not None:
+            nm.setText(QFontMetricsF(nm.font()).elidedText(
+                name, Qt.TextElideMode.ElideRight, max_name_w))
+        kids = [ic, nm]
+        lay.addWidget(ic)
+        lay.addWidget(nm)
+        lay.addStretch(1)
+        if show_count:
+            ct = QLabel(str(count))
+            ct.setObjectName("fontTileCount")
+            lay.addWidget(ct)
+            kids.append(ct)
+        if chevron:
+            cv = QLabel("›")
+            cv.setObjectName("fontTileChevron")
+            lay.addWidget(cv)
+            kids.append(cv)
+        for w in kids:
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_selected(self, on):
+        self.setProperty("selected", "true" if on else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+    def contextMenuEvent(self, event):
+        self.context.emit(event.globalPos())
+
+
+class FontChooser(QWidget):
+    """Premium font chooser: a compact toolbar trigger that opens a themed
+    panel — search, All/Favorites/Recent chips, a full-width starred font list,
+    Collections as compact pills, and Add Fonts.  Applies fonts through the same path as
+    before (so multi-selection formatting is untouched)."""
 
     fontSelected = pyqtSignal(str)
-    _FAMILY_ROLE = Qt.ItemDataRole.UserRole
+    favoriteToggled = pyqtSignal(str, bool)
 
-    def __init__(self, favorites, recents):
+    def __init__(self, owner):
         super().__init__()
-        self.setMinimumWidth(168)
-        self.setMaxVisibleItems(20)
-        self.setItemDelegate(_FontListDelegate(self))
-        self._item_model = QStandardItemModel(self)
-        self.setModel(self._item_model)
-        self._all_families = [
-            f for f in QFontDatabase.families() if not f.startswith(("@", "."))
-        ]
-        self.set_lists(favorites, recents)
-        self.activated.connect(self._on_activated)
+        self._owner = owner
+        self._current = ""
+        self._search = ""
+        self._filter = ("all",)
+        self._sort_mode = "smart"  # "smart" = MRU for Recent, A–Z elsewhere
+        self._panel = None
+        self._families = self._load_families()
 
-    def set_lists(self, favorites, recents):
-        """Rebuild the grouped model from the given favorite/recent lists."""
-        self._item_model.blockSignals(True)
-        self._item_model.clear()
-        if favorites:
-            self._add_header("\N{BLACK STAR}  Favorites")
-            for fam in favorites:
-                self._add_font(fam)
-            self._add_separator()
-        if recents:
-            self._add_header("Recently Used")
-            for fam in recents:
-                self._add_font(fam)
-            self._add_separator()
-        self._add_header("All Fonts")
-        for fam in self._all_families:
-            self._add_font(fam)
-        self._item_model.blockSignals(False)
-        # Never leave a (non-selectable) header row showing as the value.
-        for row in range(self._item_model.rowCount()):
-            if self._item_model.item(row).data(self._FAMILY_ROLE):
-                self.setCurrentIndex(row)
-                break
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self._trigger = QToolButton()
+        self._trigger.setObjectName("fontTrigger")
+        self._trigger.setMinimumWidth(170)
+        self._trigger.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._trigger.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._trigger.clicked.connect(self.open_panel)
+        lay.addWidget(self._trigger)
+        self._style_trigger()
 
-    def _add_header(self, text):
-        item = QStandardItem(text)
-        item.setFlags(Qt.ItemFlag.NoItemFlags)  # non-selectable, greyed
-        font = item.font()
-        font.setBold(True)
-        font.setUnderline(True)
-        item.setFont(font)
-        self._item_model.appendRow(item)
+    # ---- families -----------------------------------------------------------
+    def _load_families(self):
+        return sorted(
+            (f for f in QFontDatabase.families() if not f.startswith(("@", "."))),
+            key=str.lower,
+        )
 
-    def _add_separator(self):
-        item = QStandardItem()
-        item.setFlags(Qt.ItemFlag.NoItemFlags)
-        # _FontListDelegate draws a horizontal line for rows tagged this way.
-        item.setData("separator", Qt.ItemDataRole.AccessibleDescriptionRole)
-        self._item_model.appendRow(item)
+    def refresh_families(self):
+        self._families = self._load_families()
+        if self._panel is not None:
+            self._rebuild_source_model()
 
-    def _add_font(self, family):
-        item = QStandardItem(family)
-        item.setFont(QFont(family))  # preview in its own face
-        item.setData(family, self._FAMILY_ROLE)
-        self._item_model.appendRow(item)
+    def _recent_order(self):
+        return {fam: i for i, fam in enumerate(self._owner._recent_fonts)}
 
-    def _on_activated(self, index):
-        family = self.itemData(index, self._FAMILY_ROLE)
-        if family:
-            self.fontSelected.emit(family)
+    # ---- small theme-aware icons -------------------------------------------
+    def _mk_icon(self, draw, size=16):
+        scale = 2
+        pm = QPixmap(size * scale, size * scale)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw(p, size * scale)
+        p.end()
+        return QIcon(pm)
 
+    def _icon_search(self, color):
+        def draw(p, s):
+            pen = QPen(QColor(color))
+            pen.setWidthF(s * 0.09)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.46, s * 0.46))
+            p.drawLine(QPointF(s * 0.60, s * 0.60), QPointF(s * 0.84, s * 0.84))
+        return self._mk_icon(draw)
+
+    def _folder_path(self, s):
+        path = QPainterPath()
+        path.moveTo(s * 0.14, s * 0.32)
+        path.lineTo(s * 0.42, s * 0.32)
+        path.lineTo(s * 0.50, s * 0.42)
+        path.lineTo(s * 0.86, s * 0.42)
+        path.lineTo(s * 0.86, s * 0.80)
+        path.lineTo(s * 0.14, s * 0.80)
+        path.closeSubpath()
+        return path
+
+    def _icon_folder_plus(self, color):
+        def draw(p, s):
+            pen = QPen(QColor(color))
+            pen.setWidthF(s * 0.075)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(self._folder_path(s))
+            cx, cy, arm = s * 0.50, s * 0.61, s * 0.11
+            p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+            p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
+        return self._mk_icon(draw)
+
+    def _icon_collection(self, color):
+        def draw(p, s):
+            pen = QPen(QColor(color))
+            pen.setWidthF(s * 0.075)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(self._folder_path(s))
+        return self._mk_icon(draw)
+
+    def _icon_code(self, color):
+        def draw(p, s):
+            pen = QPen(QColor(color))
+            pen.setWidthF(s * 0.08)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolyline([QPointF(s * 0.40, s * 0.28), QPointF(s * 0.22, s * 0.50),
+                            QPointF(s * 0.40, s * 0.72)])
+            p.drawPolyline([QPointF(s * 0.60, s * 0.28), QPointF(s * 0.78, s * 0.50),
+                            QPointF(s * 0.60, s * 0.72)])
+            p.drawLine(QPointF(s * 0.55, s * 0.24), QPointF(s * 0.45, s * 0.76))
+        return self._mk_icon(draw)
+
+    # ---- external API (compatible with the old combo) ----------------------
     def current_family(self):
-        return self.itemData(self.currentIndex(), self._FAMILY_ROLE)
+        return self._current
 
     def set_current_family(self, family):
-        """Select the first row matching `family` without emitting fontSelected."""
-        for row in range(self._item_model.rowCount()):
-            if self._item_model.item(row).data(self._FAMILY_ROLE) == family:
-                self.setCurrentIndex(row)
-                return
+        self._current = family or ""
+        self._trigger.setText(family or "Font")
+
+    def set_lists(self, favorites, recents):
+        # Favorites/recents live on the owner; the panel reads them live.
+        if self._panel is not None:
+            self._refresh_stars()
+
+    # ---- theming ------------------------------------------------------------
+    def _style_trigger(self):
+        t = THEMES[self._owner._current_theme]
+        self._trigger.setText(self._current or "Font")
+        self._trigger.setStyleSheet(
+            "QToolButton#fontTrigger {"
+            f" background: {t['surface']}; color: {t['chrome_fg']};"
+            f" border: 1px solid {t['border']}; border-radius: 8px;"
+            " padding: 5px 10px; text-align: left; }"
+            "QToolButton#fontTrigger:hover {"
+            f" border: 1px solid {t['accent']}; }}"
+        )
+
+    def refresh_theme(self):
+        self._style_trigger()
+        if self._panel is not None:
+            self._apply_panel_theme()
+            self._rebuild_collections()
+
+    # ---- panel open/close ---------------------------------------------------
+    def open_panel(self):
+        if self._panel is None:
+            self._build_panel()
+        self._apply_panel_theme()
+        self._rebuild_collections()
+        self._refresh_stars()
+        self._reselect_chip()
+        self._apply_filter()
+        self._update_footer()
+        panel = self._panel
+        # Position just under the trigger, clamped to the screen.
+        gp = self._trigger.mapToGlobal(QPoint(0, self._trigger.height() + 4))
+        screen = QApplication.primaryScreen().availableGeometry()
+        x = max(screen.left() + 6, min(gp.x(), screen.right() - panel.width() - 6))
+        y = min(gp.y(), screen.bottom() - panel.height() - 6)
+        panel.move(x, max(screen.top() + 6, y))
+        panel.show()
+        panel.raise_()
+        panel.activateWindow()
+        self._search_box.setFocus()
+
+    def close_panel(self):
+        if self._panel is not None:
+            self._panel.hide()
+
+    # ---- panel construction -------------------------------------------------
+    def _build_panel(self):
+        panel = QFrame(self)
+        panel.setObjectName("fontPanel")
+        panel.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        panel.setFixedSize(400, 724)
+        panel.installEventFilter(self)
+        root = QVBoxLayout(panel)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(9)
+
+        header = QHBoxLayout()
+        title = QLabel("Choose a Font")
+        title.setObjectName("fontPanelTitle")
+        close = QToolButton()
+        close.setObjectName("fontPanelClose")
+        close.setText("\N{MULTIPLICATION SIGN}")
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.clicked.connect(self.close_panel)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(close)
+        root.addLayout(header)
+
+        self._search_box = QLineEdit()
+        self._search_box.setObjectName("fontSearch")
+        self._search_box.setPlaceholderText("Search fonts…")
+        self._search_box.setClearButtonEnabled(True)
+        self._search_action = self._search_box.addAction(
+            self._icon_search(THEMES[self._owner._current_theme]["muted"]),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self._search_box.textChanged.connect(self._on_search)
+        root.addWidget(self._search_box)
+
+        chips = QHBoxLayout()
+        chips.setSpacing(7)
+        self._chip_group = QButtonGroup(panel)
+        self._chip_group.setExclusive(True)
+        self._chip_all = self._make_chip("All Fonts", ("all",))
+        self._chip_fav = self._make_chip("Favorites", ("favorites",))
+        self._chip_recent = self._make_chip("Recent", ("recent",))
+        for chip in (self._chip_all, self._chip_fav, self._chip_recent):
+            chips.addWidget(chip, 1)  # equal share of the full width, no spacers
+        self._chip_all.setChecked(True)
+        root.addLayout(chips)
+
+        # font list (full width)
+        rhead = QHBoxLayout()
+        self._list_title = QLabel("ALL FONTS")
+        self._list_title.setObjectName("fontListTitle")
+        self._sort_btn = QToolButton()
+        self._sort_btn.setObjectName("fontListSort")
+        self._sort_btn.setText("A–Z ↓")
+        self._sort_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sort_btn.setToolTip("Toggle sort order")
+        self._sort_btn.clicked.connect(self._toggle_sort)
+        rhead.addWidget(self._list_title)
+        rhead.addStretch(1)
+        rhead.addWidget(self._sort_btn)
+        root.addLayout(rhead)
+
+        self._source = QStandardItemModel(self)
+        self._proxy = _FontFilterProxy(self)
+        self._proxy.setSourceModel(self._source)
+        self._proxy.setDynamicSortFilter(True)
+        self._proxy.sort(0)
+        self._rebuild_source_model()
+        self._list = _FontListView()
+        self._list.setModel(self._proxy)
+        self._list.setItemDelegate(_FontRowDelegate(self._list))
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._list.setUniformItemSizes(True)
+        self._list.starClicked.connect(self._on_star_clicked)
+        self._list.rowPicked.connect(self._on_row_picked)
+        self._list.rowContext.connect(self._on_row_context)
+        self._list.activated.connect(self._on_row_picked)  # keyboard Enter
+        self._search_box.installEventFilter(self)
+        self._list.installEventFilter(self)
+        root.addWidget(self._list, 1)
+
+        # My Collections heading (the New-collection tile is the creation control).
+        root.addSpacing(7)  # a little breathing room above the heading
+        clab = QLabel("MY COLLECTIONS")
+        clab.setObjectName("fontSideHead")
+        root.addWidget(clab)
+        # Personal collections: a 2-column tile grid in a height-capped scroll
+        # area (so lots of collections scroll without eating the font list).
+        grid_host = QWidget()
+        grid_host.setObjectName("fontCollGrid")
+        self._collections_grid = QGridLayout(grid_host)
+        self._collections_grid.setContentsMargins(0, 0, 0, 0)
+        self._collections_grid.setSpacing(6)
+        self._collections_grid.setColumnStretch(0, 1)
+        self._collections_grid.setColumnStretch(1, 1)
+        self._coll_scroll = QScrollArea()
+        self._coll_scroll.setObjectName("fontCollScroll")
+        self._coll_scroll.setWidget(grid_host)
+        self._coll_scroll.setWidgetResizable(True)
+        self._coll_scroll.setMaximumHeight(130)
+        self._coll_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._coll_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Transparency is applied by scoped rules in the panel stylesheet (a bare
+        # "background: transparent" here would cascade and blank the tiles).
+        self._coll_scroll.setAutoFillBackground(False)
+        self._coll_scroll.viewport().setAutoFillBackground(False)
+        root.addWidget(self._coll_scroll)
+        # Divider, then Monospace (a built-in filter) kept fixed at the bottom.
+        div_a = QFrame()
+        div_a.setObjectName("fontTileDivider")
+        div_a.setFrameShape(QFrame.Shape.HLine)
+        root.addWidget(div_a)
+        self._mono_slot = QVBoxLayout()
+        self._mono_slot.setContentsMargins(0, 0, 0, 0)
+        root.addLayout(self._mono_slot)
+        div_b = QFrame()
+        div_b.setObjectName("fontTileDivider")
+        div_b.setFrameShape(QFrame.Shape.HLine)
+        root.addWidget(div_b)
+
+        footer = QHBoxLayout()
+        add_fonts = QToolButton()
+        add_fonts.setObjectName("fontAddBtn")
+        add_fonts.setText("\N{HEAVY PLUS SIGN}  Add Fonts")
+        add_fonts.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_fonts.clicked.connect(self._add_fonts)
+        self._footer_count = QLabel("")
+        self._footer_count.setObjectName("fontFooterCount")
+        footer.addWidget(add_fonts)
+        footer.addStretch(1)
+        footer.addWidget(self._footer_count)
+        root.addLayout(footer)
+
+        self._panel = panel
+
+    def _make_chip(self, text, flt):
+        chip = QToolButton()
+        chip.setObjectName("fontChip")
+        chip.setCheckable(True)
+        chip.setText(text)
+        chip.setMinimumHeight(26)
+        chip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chip_group.addButton(chip)
+        chip.clicked.connect(lambda: self._set_filter(flt))
+        chip._filter = flt
+        return chip
+
+    # ---- model + filtering --------------------------------------------------
+    def _rebuild_source_model(self):
+        fav = {f.lower() for f in self._owner._fav_fonts}
+        self._source.clear()
+        for family in self._families:
+            item = QStandardItem(family)
+            item.setData(QFont(family), Qt.ItemDataRole.FontRole)
+            item.setData(family, _FONT_FAMILY_ROLE)
+            item.setData(family.lower() in fav, _FONT_FAV_ROLE)
+            item.setData(QFontDatabase.isFixedPitch(family), _FONT_MONO_ROLE)
+            self._source.appendRow(item)
+
+    def _accepts(self, source_index):
+        family = self._source.data(source_index, _FONT_FAMILY_ROLE)
+        if not family:
+            return False
+        if self._search and self._search not in family.lower():
+            return False
+        kind = self._filter[0]
+        if kind == "all":
+            return True
+        if kind == "favorites":
+            return family in self._owner._fav_fonts
+        if kind == "recent":
+            return family in self._owner._recent_fonts
+        if kind == "mono":
+            return bool(self._source.data(source_index, _FONT_MONO_ROLE))
+        if kind == "collection":
+            return family in self._owner._font_collections.get(self._filter[1], [])
+        return True
+
+    def _on_search(self, text):
+        self._search = text.strip().lower()
+        self._proxy.invalidateFilter()
+        self._update_footer()
+
+    def _set_filter(self, flt):
+        self._filter = flt
+        # Keep chip / sidebar selection states consistent (one active filter).
+        is_chip = flt in (("all",), ("favorites",), ("recent",))
+        self._chip_group.setExclusive(False)
+        for chip in (self._chip_all, self._chip_fav, self._chip_recent):
+            chip.setChecked(is_chip and chip._filter == flt)
+        self._chip_group.setExclusive(True)
+        for tile in getattr(self, "_collection_tiles", []):
+            tile.set_selected(getattr(tile, "_filter", None) == flt)
+        self._apply_filter()
+
+    def _apply_filter(self):
+        titles = {"all": "ALL FONTS", "favorites": "FAVORITES",
+                  "recent": "RECENT", "mono": "MONOSPACE"}
+        kind = self._filter[0]
+        self._list_title.setText(
+            self._filter[1].upper() if kind == "collection" else titles.get(kind, "ALL FONTS")
+        )
+        self._update_sort_label()
+        self._proxy.invalidate()  # re-filter AND re-sort (Recent MRU vs A–Z)
+        self._update_footer()
+
+    def _toggle_sort(self):
+        self._sort_mode = "alpha" if self._sort_mode == "smart" else "smart"
+        self._update_sort_label()
+        self._proxy.invalidate()
+
+    def _update_sort_label(self):
+        if self._filter == ("recent",) and self._sort_mode == "smart":
+            self._sort_btn.setText("Recent ↓")
+        else:
+            self._sort_btn.setText("A–Z ↓")
+
+    def _reselect_chip(self):
+        if self._filter in (("all",), ("favorites",), ("recent",)):
+            {("all",): self._chip_all, ("favorites",): self._chip_fav,
+             ("recent",): self._chip_recent}[self._filter].setChecked(True)
+
+    def _update_footer(self):
+        shown = self._proxy.rowCount()
+        total = len(self._families)
+        favs = len(self._owner._fav_fonts)
+        if self._search or self._filter != ("all",):
+            self._footer_count.setText(f"{shown} shown · {total} fonts")
+        else:
+            self._footer_count.setText(f"{total} fonts · {favs} favorites")
+
+    # ---- stars / favorites --------------------------------------------------
+    def _refresh_stars(self):
+        fav = {f.lower() for f in self._owner._fav_fonts}
+        for row in range(self._source.rowCount()):
+            item = self._source.item(row)
+            fam = item.data(_FONT_FAMILY_ROLE)
+            item.setData(bool(fam and fam.lower() in fav), _FONT_FAV_ROLE)
+
+    def _on_star_clicked(self, proxy_index):
+        family = proxy_index.data(_FONT_FAMILY_ROLE)
+        if not family:
+            return
+        low = family.lower()
+        fav = self._owner._fav_fonts
+        now = low not in {f.lower() for f in fav}
+        fav[:] = [f for f in fav if f.lower() != low]
+        if now:
+            fav.append(family)
+            fav.sort(key=str.lower)
+        src = self._proxy.mapToSource(proxy_index)
+        self._source.item(src.row()).setData(now, _FONT_FAV_ROLE)
+        self._owner._save_font_prefs()
+        self._owner._update_fav_button()
+        if self._filter == ("favorites",):
+            self._proxy.invalidateFilter()
+        self._update_footer()
+        self.favoriteToggled.emit(family, now)
+
+    # ---- picking a font -----------------------------------------------------
+    def _on_row_picked(self, proxy_index):
+        family = proxy_index.data(_FONT_FAMILY_ROLE)
+        if family:
+            self.set_current_family(family)
+            self.fontSelected.emit(family)
+            self.close_panel()
+
+    # ---- right-click: collections ------------------------------------------
+    def _on_row_context(self, proxy_index, global_pos):
+        family = proxy_index.data(_FONT_FAMILY_ROLE)
+        if not family:
+            return
+        menu = QMenu(self._panel)
+        is_fav = family in self._owner._fav_fonts
+        fav_act = menu.addAction("Remove from favorites" if is_fav else "Add to favorites")
+        fav_act.triggered.connect(
+            lambda _=False, i=QModelIndex(proxy_index): self._on_star_clicked(i)
+        )
+        menu.addSeparator()
+        cols = self._owner._font_collections
+        add_menu = menu.addMenu("Add to collection")
+        for name in cols:
+            if family not in cols[name]:
+                add_menu.addAction(name).triggered.connect(
+                    lambda _=False, n=name, f=family: self._add_to_collection(f, n)
+                )
+        if not add_menu.actions():
+            empty = add_menu.addAction("(in all collections)")
+            empty.setEnabled(False)
+        add_menu.addSeparator()
+        add_menu.addAction("New collection…").triggered.connect(
+            lambda _=False, f=family: self._new_collection(f)
+        )
+        in_cols = [n for n in cols if family in cols[n]]
+        if in_cols:
+            rem_menu = menu.addMenu("Remove from collection")
+            for name in in_cols:
+                rem_menu.addAction(name).triggered.connect(
+                    lambda _=False, n=name, f=family: self._remove_from_collection(f, n)
+                )
+        menu.exec(global_pos)
+
+    # ---- collections CRUD ---------------------------------------------------
+    def _rebuild_collections(self):
+        accent = THEMES[self._owner._current_theme]["accent"]
+        self._collection_tiles = []
+        grid = self._collections_grid
+        while grid.count():
+            w = grid.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        while self._mono_slot.count():
+            w = self._mono_slot.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        # Personal collections + a matching New-collection tile, 2-column grid.
+        folder = self._icon_collection(accent)
+        cells = []
+        for name, fonts in self._owner._font_collections.items():
+            tile = _CollectionTile(name, len(fonts), folder, max_name_w=118)
+            tile._filter = ("collection", name)
+            tile.set_selected(self._filter == tile._filter)
+            tile.clicked.connect(lambda n=name: self._set_filter(("collection", n)))
+            tile.context.connect(lambda pos, n=name: self._collection_row_menu(n, pos))
+            cells.append(tile)
+            self._collection_tiles.append(tile)
+        new_tile = _CollectionTile("New collection", 0, self._icon_folder_plus(accent),
+                                   show_count=False, max_name_w=150)
+        new_tile.setObjectName("fontTileNew")
+        new_tile.clicked.connect(lambda: self._new_collection())
+        cells.append(new_tile)
+        for i, tile in enumerate(cells):
+            grid.addWidget(tile, i // 2, i % 2)
+        grid_rows = max(1, (len(cells) + 1) // 2)
+        self._coll_scroll.setFixedHeight(min(grid_rows * 40 + (grid_rows - 1) * 6, 130))
+
+        # Monospace — a built-in filter, fixed below the grid, with a chevron.
+        mono = _CollectionTile("Monospace", 0, self._icon_code(accent),
+                               show_count=False, chevron=True)
+        mono._filter = ("mono",)
+        mono.set_selected(self._filter == ("mono",))
+        mono.clicked.connect(lambda: self._set_filter(("mono",)))
+        self._mono_slot.addWidget(mono)
+        self._collection_tiles.append(mono)
+
+    def _collection_row_menu(self, name, global_pos):
+        menu = QMenu(self._panel)
+        menu.addAction("Rename…").triggered.connect(
+            lambda _=False, n=name: self._rename_collection(n)
+        )
+        menu.addAction("Delete").triggered.connect(
+            lambda _=False, n=name: self._delete_collection(n)
+        )
+        menu.exec(global_pos)
+
+    def _new_collection(self, add_font=None):
+        name = self._ask_name("New collection", "Collection name:", "")
+        if not name:
+            return
+        if name in self._owner._font_collections:
+            QMessageBox.information(self._panel, "Collections",
+                                    f"A collection named “{name}” already exists.")
+            return
+        self._owner._font_collections[name] = [add_font] if add_font else []
+        self._owner._save_font_prefs()
+        self._rebuild_collections()
+
+    def _rename_collection(self, old):
+        name = self._ask_name("Rename collection", "New name:", old)
+        if not name or name == old:
+            return
+        if name in self._owner._font_collections:
+            QMessageBox.information(self._panel, "Collections",
+                                    f"A collection named “{name}” already exists.")
+            return
+        cols = self._owner._font_collections
+        # Preserve order while renaming the key.
+        self._owner._font_collections = {
+            (name if k == old else k): v for k, v in cols.items()
+        }
+        if self._filter == ("collection", old):
+            self._filter = ("collection", name)
+        self._owner._save_font_prefs()
+        self._rebuild_collections()
+        self._apply_filter()
+
+    def _delete_collection(self, name):
+        if QMessageBox.question(
+            self._panel, "Delete collection",
+            f"Delete the collection “{name}”?\n"
+            "(Your fonts stay installed — only the collection is removed.)",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._owner._font_collections.pop(name, None)
+        if self._filter == ("collection", name):
+            self._filter = ("all",)
+            self._chip_all.setChecked(True)
+        self._owner._save_font_prefs()
+        self._rebuild_collections()
+        self._apply_filter()
+
+    def _add_to_collection(self, family, name):
+        fonts = self._owner._font_collections.setdefault(name, [])
+        if family not in fonts:
+            fonts.append(family)
+            self._owner._save_font_prefs()
+            self._rebuild_collections()
+            if self._filter == ("collection", name):
+                self._proxy.invalidateFilter()
+
+    def _remove_from_collection(self, family, name):
+        fonts = self._owner._font_collections.get(name, [])
+        if family in fonts:
+            fonts.remove(family)
+            self._owner._save_font_prefs()
+            self._rebuild_collections()
+            if self._filter == ("collection", name):
+                self._proxy.invalidateFilter()
+                self._update_footer()
+
+    def _ask_name(self, title, label, initial):
+        dialog = QInputDialog(self._panel)
+        dialog.setWindowTitle(title)
+        dialog.setLabelText(label)
+        dialog.setTextValue(initial)
+        t = THEMES[self._owner._current_theme]
+        dialog.setStyleSheet(
+            f"QInputDialog, QDialog {{ background: {t['chrome_bottom']}; }}"
+            f"QLabel {{ color: {t['chrome_fg']}; background: transparent; }}"
+            f"QLineEdit {{ background: {t['surface']}; color: {t['chrome_fg']};"
+            f" border: 1px solid {t['border']}; border-radius: 6px; padding: 5px; }}"
+            f"QPushButton {{ background: {t['surface']}; color: {t['chrome_fg']};"
+            f" border: 1px solid {t['border']}; border-radius: 6px; padding: 5px 16px; }}"
+            f"QPushButton:hover {{ background: {t['button_hover']}; }}"
+        )
+        if dialog.exec():
+            return dialog.textValue().strip()
+        return ""
+
+    # ---- add fonts ----------------------------------------------------------
+    def _add_fonts(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self._panel, "Add fonts to MoonScribe", "",
+            "Fonts (*.ttf *.otf *.ttc)",
+        )
+        if not paths:
+            return
+        dest = _custom_fonts_dir()
+        added = 0
+        for src in paths:
+            try:
+                target = os.path.join(dest, os.path.basename(src))
+                if os.path.abspath(src) != os.path.abspath(target):
+                    shutil.copy2(src, target)
+                if QFontDatabase.addApplicationFont(target) != -1:
+                    added += 1
+            except OSError:
+                continue
+        if added:
+            self.refresh_families()
+            self._rebuild_source_model()
+            self._refresh_stars()
+            self._apply_filter()
+            self._update_footer()
+        QMessageBox.information(
+            self._panel, "Add fonts",
+            f"Added {added} font file(s). They'll be here next time too." if added
+            else "No new fonts were added.",
+        )
+
+    # ---- theming the panel --------------------------------------------------
+    @staticmethod
+    def _blend(c1, c2, frac):
+        """Mix c1 toward c2 by frac (0..1) — used to lift tiles off the panel."""
+        a, b = QColor(c1), QColor(c2)
+        return QColor(
+            round(a.red() + (b.red() - a.red()) * frac),
+            round(a.green() + (b.green() - a.green()) * frac),
+            round(a.blue() + (b.blue() - a.blue()) * frac),
+        ).name()
+
+    def _apply_panel_theme(self):
+        t = THEMES[self._owner._current_theme]
+        self._list.itemDelegate().set_theme(
+            t["chrome_fg"], t["sel_bg"], t["sel_fg"], t["button_hover"], t["surface"])
+        self._search_action.setIcon(self._icon_search(t["muted"]))
+        chip_on = t["accent"]
+        tile_bg = t["surface"]  # consistent with the font-row background
+        tile_hover = self._blend(t["surface"], t["chrome_fg"], 0.10)
+        self._panel.setStyleSheet(f"""
+            #fontPanel {{ background: {t['chrome_bottom']};
+                border: 1px solid {t['border']}; border-radius: 14px; }}
+            #fontPanelTitle {{ color: {t['chrome_fg']}; font-size: 16px; font-weight: bold; }}
+            #fontPanelClose {{ color: {t['muted']}; border: none; font-size: 16px; }}
+            #fontPanelClose:hover {{ color: {t['chrome_fg']}; }}
+            QLineEdit#fontSearch {{ background: {t['surface']}; color: {t['chrome_fg']};
+                border: 1px solid {t['border']}; border-radius: 10px; padding: 9px 12px; }}
+            QToolButton#fontChip {{ background: {t['surface']}; color: {t['chrome_fg']};
+                border: 1px solid {t['border']}; border-radius: 8px; padding: 4px 8px;
+                font-size: 12px; }}
+            QToolButton#fontChip:checked {{ background: {chip_on}; color: #ffffff;
+                border: 1px solid {chip_on}; }}
+            QLabel#fontSideHead, QLabel#fontListTitle {{ color: {t['muted']};
+                font-size: 11px; font-weight: bold; letter-spacing: 1px; }}
+            QToolButton#fontListSort {{ color: {t['muted']}; font-size: 11px;
+                border: none; background: transparent; }}
+            QToolButton#fontListSort:hover {{ color: {t['chrome_fg']}; }}
+            QToolButton#fontSideAdd {{ color: {t['muted']}; border: none; font-size: 14px; }}
+            QToolButton#fontSideAdd:hover {{ color: {t['chrome_fg']}; }}
+            QFrame#fontTile {{ background: {tile_bg}; border: none; border-radius: 8px; }}
+            QFrame#fontTile:hover {{ background: {tile_hover}; }}
+            QFrame#fontTile[selected="true"] {{ background: {t['button_hover']}; }}
+            QLabel#fontTileName {{ color: {t['chrome_fg']}; background: transparent; }}
+            QLabel#fontTileCount {{ color: {t['muted']}; background: transparent; }}
+            QLabel#fontTileChevron {{ color: {t['muted']}; background: transparent;
+                font-size: 15px; }}
+            QFrame#fontTileNew {{ background: {tile_bg}; border: none; border-radius: 8px; }}
+            QFrame#fontTileNew:hover {{ background: {tile_hover}; }}
+            QFrame#fontTileNew QLabel#fontTileName {{ color: {t['accent']}; }}
+            QFrame#fontTileDivider {{ color: {t['border']}; max-height: 1px; }}
+            QScrollArea#fontCollScroll {{ background: transparent; border: none; }}
+            QScrollArea#fontCollScroll > QWidget {{ background: transparent; }}
+            QWidget#fontCollGrid {{ background: transparent; }}
+            QListView {{ background: transparent; border: none; }}
+            QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px 1px; }}
+            QScrollBar::handle:vertical {{ background: {t['scrollbar']};
+                border-radius: 4px; min-height: 30px; }}
+            QScrollBar::handle:vertical:hover {{ background: {t['scrollbar_hover']}; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+            QToolButton#fontAddBtn {{ background: {t['surface']}; color: {t['chrome_fg']};
+                border: 1px solid {t['border']}; border-radius: 10px; padding: 9px 16px; }}
+            QToolButton#fontAddBtn:hover {{ background: {t['button_hover']}; }}
+            QLabel#fontFooterCount {{ color: {t['muted']}; }}
+        """)
+
+    # ---- events -------------------------------------------------------------
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.close_panel()
+                return True
+            # Down from the search box drops into the list for arrow navigation.
+            if obj is self._search_box and event.key() == Qt.Key.Key_Down:
+                if self._proxy.rowCount():
+                    self._list.setFocus()
+                    if not self._list.currentIndex().isValid():
+                        self._list.setCurrentIndex(self._proxy.index(0, 0))
+                return True
+        return super().eventFilter(obj, event)
 
 
 class SpellHighlighter(QSyntaxHighlighter):
@@ -973,16 +2285,16 @@ class MoonScribe(QMainWindow):
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.setMovable(True)
-        # We supply our own themed close (×) button per tab instead of the
-        # style's default light-grey box, so leave tabsClosable off here.
         self.tabs.setTabsClosable(False)
         self.tabs.currentChanged.connect(self._on_tab_changed)
-        # Right-click a tab to rename it (handy for notebook-style sessions —
-        # name tabs without having to save each one to its own file).
-        tab_bar = self.tabs.tabBar()
-        tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        tab_bar.customContextMenuRequested.connect(self._tabbar_context_menu)
+        # The native tab bar can only scroll sideways, never wrap.  Hide it and
+        # drive the QTabWidget's pages with our own wrapping tab strip, so many
+        # tabs stack onto rows instead of running off the edge.  Reordering,
+        # renaming and the × close buttons all live on the custom chips.
+        self.tabs.tabBar().hide()
+        self._tab_chips = []
+        self._tab_drag_source = None
+        self._tab_strip = _TabStrip(self)
 
         # A slim "update available" notice lives just above the editor, tucked
         # under the toolbars.  It stays hidden unless the launch-time check finds
@@ -993,6 +2305,7 @@ class MoonScribe(QMainWindow):
         central_layout.setContentsMargins(0, 0, 0, 0)
         central_layout.setSpacing(0)
         central_layout.addWidget(self._update_bar)
+        central_layout.addWidget(self._tab_strip)
         central_layout.addWidget(self.tabs)
         self.setCentralWidget(central)
 
@@ -1002,9 +2315,20 @@ class MoonScribe(QMainWindow):
         self._fav_fonts = list(self._settings.value("fonts/favorites", []) or [])
         self._recent_fonts = list(self._settings.value("fonts/recent", []) or [])
         self._last_font = self._settings.value("fonts/last", "") or ""
+        # Personal font Collections: {name: [family, ...]}; a font may be in many.
+        # Stored as JSON so the ordered, nested structure round-trips cleanly.
+        raw_collections = self._settings.value("fonts/collections", "") or ""
+        try:
+            loaded = json.loads(raw_collections) if raw_collections else {}
+            self._font_collections = loaded if isinstance(loaded, dict) else {}
+        except (ValueError, TypeError):
+            self._font_collections = {}
+        self._load_custom_fonts()  # register user-added fonts before the chooser
         # Last colours chosen this session, for one-click re-apply (None = none yet).
         self._last_text_color = None
         self._last_highlight_color = None
+        # Recently used colours (hex), shared across every picker, kept across launches.
+        self._recent_colors = list(self._settings.value("colors/recent", []) or [])
 
         # The document's base font: what blank lines and un-formatted text fall
         # back to.  Kept in step with toolbar picks (when nothing is selected)
@@ -1031,6 +2355,12 @@ class MoonScribe(QMainWindow):
         # Spellchecker: a red wavy underline overlay plus right-click suggestions.
         self._spell = SpellChecker() if SpellChecker is not None else None
         self._spell_enabled = self._spell is not None
+        # Words the user has taught MoonScribe (e.g. World of Warcraft names),
+        # remembered across launches and folded into the checker so they stop
+        # being flagged.  Stored lower-case to match how the checker compares.
+        self._custom_words = set(self._settings.value("spell/custom_words", []) or [])
+        if self._spell is not None and self._custom_words:
+            self._spell.word_frequency.load_words(self._custom_words)
         # Each tab's editor gets its own highlighter + context menu in _new_editor.
 
         # Autosave / crash recovery bookkeeping.
@@ -1144,7 +2474,6 @@ class MoonScribe(QMainWindow):
         """Create a fresh blank tab and (by default) switch to it."""
         editor = self._new_editor()
         index = self.tabs.addTab(editor, "Untitled")
-        self._install_close_button(editor, index)
         self._apply_editor_appearance_one(editor, THEMES[self._current_theme])
         if make_current:
             self.tabs.setCurrentIndex(index)
@@ -1168,31 +2497,94 @@ class MoonScribe(QMainWindow):
         painter.end()
         return QIcon(pixmap)
 
-    def _install_close_button(self, editor, index):
-        """Give each tab our own × button so its colour follows the theme."""
-        button = QToolButton()
-        button.setObjectName("tabClose")
-        button.setAutoRaise(True)
-        button.setFixedSize(18, 18)
-        button.setIconSize(QSize(11, 11))
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setToolTip("Close tab")
-        button.setIcon(self._close_icon(THEMES[self._current_theme]["chrome_fg"]))
-        button.clicked.connect(
-            lambda _=False, e=editor: self._close_tab(self.tabs.indexOf(e))
-        )
-        editor._close_btn = button
-        self.tabs.tabBar().setTabButton(index, QTabBar.ButtonPosition.RightSide, button)
-
-    def _refresh_close_buttons(self, color):
-        for editor in self._all_editors():
-            button = getattr(editor, "_close_btn", None)
-            if button is not None:
-                button.setIcon(self._close_icon(color))
-
     def _update_tabbar_visibility(self):
-        """Keep the minimal look: the tab strip only appears with 2+ notes."""
-        self.tabs.tabBar().setVisible(self.tabs.count() > 1)
+        """Rebuild the custom tab strip (shown only with 2+ notes)."""
+        self._rebuild_tabs()
+
+    def _style_tab_chip(self, chip, selected, theme):
+        # Keep tabs clearly visible on every theme: a solid chip with a real
+        # border; the active tab pops with the accent colour and bold text.
+        if selected:
+            bg, fg, border, weight = (
+                theme["button_hover"], theme["chrome_fg"], theme["accent"], "bold")
+        else:
+            bg, fg, border, weight = (
+                theme["surface"], theme["chrome_fg"], theme["muted"], "normal")
+        chip.setStyleSheet(
+            f"#tabChip {{ background: {bg}; border: 1px solid {border};"
+            " border-radius: 9px; }"
+            f"#tabChip QLabel {{ color: {fg}; background: transparent;"
+            f" font-weight: {weight}; }}"
+            "#tabChip QToolButton { background: transparent; border: none; }"
+        )
+
+    def _rebuild_tabs(self):
+        """Rebuild the wrapping tab strip from the (hidden) QTabWidget's tabs."""
+        strip = self._tab_strip
+        while strip.flow.count():
+            item = strip.flow.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._tab_chips = []
+        theme = THEMES[self._current_theme]
+        close_icon = self._close_icon(theme["glyph_fg"])
+        current = self.tabs.currentWidget()
+        for i in range(self.tabs.count()):
+            editor = self.tabs.widget(i)
+            chip = _TabChip(self, editor)
+            chip.set_text(self.tabs.tabText(i))
+            chip.set_close_icon(close_icon)
+            self._style_tab_chip(chip, editor is current, theme)
+            strip.flow.addWidget(chip)
+            self._tab_chips.append(chip)
+        strip.setVisible(self.tabs.count() > 1)
+        strip.updateGeometry()
+
+    def _refresh_tab_selection(self):
+        """Restyle chips so the current tab stands out, without a full rebuild."""
+        theme = THEMES[self._current_theme]
+        current = self.tabs.currentWidget()
+        for chip in self._tab_chips:
+            self._style_tab_chip(chip, chip.editor is current, theme)
+
+    def _tab_chip_context(self, chip, global_pos):
+        """Right-click a chip: rename or close that tab."""
+        if self.tabs.indexOf(chip.editor) < 0:
+            return
+        menu = QMenu(self)
+        menu.addAction("Rename tab…").triggered.connect(
+            lambda _=False, e=chip.editor: self._rename_tab(self.tabs.indexOf(e))
+        )
+        menu.addSeparator()
+        menu.addAction("Close tab").triggered.connect(
+            lambda _=False, e=chip.editor: self._close_tab(self.tabs.indexOf(e))
+        )
+        menu.exec(global_pos)
+
+    def _reorder_tab(self, src_editor, target_editor, after):
+        """Move a dragged tab next to a target chip (or to the end if None)."""
+        src = self.tabs.indexOf(src_editor)
+        if src < 0:
+            self._tab_drag_source = None
+            return
+        if target_editor is None:
+            to = self.tabs.count() - 1
+        else:
+            dst = self.tabs.indexOf(target_editor)
+            if dst < 0:
+                self._tab_drag_source = None
+                return
+            if src < dst:
+                to = dst if after else dst - 1
+            else:
+                to = dst + 1 if after else dst
+        to = max(0, min(self.tabs.count() - 1, to))
+        if to != src:
+            self.tabs.tabBar().moveTab(src, to)
+        self._tab_drag_source = None
+        self._rebuild_tabs()
 
     def _update_tab_label(self, editor):
         index = self.tabs.indexOf(editor)
@@ -1206,11 +2598,16 @@ class MoonScribe(QMainWindow):
             name = "Untitled"
         marker = "*" if editor.document().isModified() else ""
         self.tabs.setTabText(index, f"{marker}{name}")
+        for chip in self._tab_chips:  # keep the custom strip's label in step
+            if chip.editor is editor:
+                chip.set_text(f"{marker}{name}")
+                break
 
     def _on_tab_changed(self, index):
         editor = self.editor
         if editor is None:
             return
+        self._refresh_tab_selection()
         self._update_counts()
         self._update_title()
         self._sync_toolbar(editor.currentCharFormat())
@@ -1258,27 +2655,15 @@ class MoonScribe(QMainWindow):
             self._add_tab()
         self._update_tabbar_visibility()
 
-    def _tabbar_context_menu(self, pos):
-        """Right-click menu on a tab: rename (or close) it."""
-        bar = self.tabs.tabBar()
-        index = bar.tabAt(pos)
-        if index < 0:
-            return
-        menu = QMenu(self)
-        rename_act = menu.addAction("Rename tab…")
-        rename_act.triggered.connect(lambda _=False, i=index: self._rename_tab(i))
-        menu.addSeparator()
-        close_act = menu.addAction("Close tab")
-        close_act.triggered.connect(lambda _=False, i=index: self._close_tab(i))
-        menu.exec(bar.mapToGlobal(pos))
-
     def _rename_tab(self, index):
-        """Give a tab a custom name without saving it to a file — the label is
-        stored on the note (and travels into notebooks, which already keep each
-        tab's name).  Note: once a tab is saved to a file, its filename shows."""
+        """Rename a tab.  For an unsaved note this sets a friendly label that
+        travels into notebooks.  For a note already saved to its own file, the
+        tab shows the filename, so renaming renames the file on disk (same
+        folder and extension) — keeping the label and the file in step."""
         editor = self.tabs.widget(index)
         if editor is None:
             return
+        saved = bool(editor._path)
         if editor._suggested:
             current = editor._suggested
         elif editor._path:
@@ -1289,7 +2674,7 @@ class MoonScribe(QMainWindow):
         theme = THEMES[self._current_theme]
         dialog = QInputDialog(self)
         dialog.setWindowTitle("Rename tab")
-        dialog.setLabelText("Tab name:")
+        dialog.setLabelText("New file name:" if saved else "Tab name:")
         dialog.setTextValue(current)
         dialog.setInputMode(QInputDialog.InputMode.TextInput)
         dialog.setStyleSheet(
@@ -1306,7 +2691,55 @@ class MoonScribe(QMainWindow):
         name = dialog.textValue().strip()
         if not name:
             return
-        editor._suggested = name
+        if saved:
+            self._rename_saved_file(editor, name)
+        else:
+            editor._suggested = name
+            self._update_tab_label(editor)
+            if editor is self.editor:
+                self._update_title()
+
+    def _rename_saved_file(self, editor, name):
+        """Rename a saved note's file on disk, keeping its folder + extension."""
+        old = editor._path
+        folder = os.path.dirname(old)
+        ext = os.path.splitext(old)[1] or ".mnote"  # preserve the real extension
+        base = name
+        if ext and base.lower().endswith(ext.lower()):
+            base = base[: -len(ext)]  # user re-typed the extension; don't double it
+        base = base.strip()
+        if not base:
+            return
+
+        invalid = '<>:"/\\|?*'
+        if any(c in base for c in invalid):
+            QMessageBox.warning(
+                self, "Rename note",
+                "A file name can't contain any of these characters:\n"
+                "        < > : \" / \\ | ? *",
+            )
+            return
+
+        new = os.path.join(folder, base + ext)
+        if os.path.normcase(os.path.abspath(new)) == os.path.normcase(os.path.abspath(old)):
+            return  # same name — nothing to do
+        if os.path.exists(new):
+            QMessageBox.warning(
+                self, "Rename note",
+                f"A file named “{base + ext}” already exists in this "
+                "folder.\nPlease choose a different name.",
+            )
+            return
+        try:
+            os.rename(old, new)
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "Rename note",
+                f"Sorry, the file couldn't be renamed:\n{exc}",
+            )
+            return
+        editor._path = new
+        editor._suggested = None  # the filename is the label again
         self._update_tab_label(editor)
         if editor is self.editor:
             self._update_title()
@@ -1390,6 +2823,9 @@ class MoonScribe(QMainWindow):
                 lambda _=False, n=count: self._insert_columns(n)
             )
         columns_menu.addSeparator()
+        columns_menu.addAction("Column color…").triggered.connect(
+            lambda _=False: self._set_column_color()
+        )
         columns_menu.addAction("Remove columns").triggered.connect(
             lambda _=False: self._remove_columns()
         )
@@ -1438,28 +2874,69 @@ class MoonScribe(QMainWindow):
             )
             menu.insertActions(first, [resize_act, remove_act])
             menu.insertSeparator(first)
+        # Right-clicking inside a columns block: offer to colour its dividers.
+        if editor.cursorForPosition(pos).currentTable() is not None:
+            first = menu.actions()[0] if menu.actions() else None
+            col_act = QAction("Column color…", menu)
+            col_act.triggered.connect(lambda _=False: self._set_column_color())
+            menu.insertAction(first, col_act)
+            menu.insertSeparator(first)
         if self._spell is not None and self._spell_enabled:
+            first = menu.actions()[0] if menu.actions() else None
+            spell_actions = []
+
+            # The word actually right-clicked: offer close suggestions, and a
+            # one-word "add to dictionary" when there's no selection to add in bulk.
+            sel = editor.textCursor()
+            has_sel = sel.hasSelection()
             cursor = editor.cursorForPosition(pos)
             cursor.select(QTextCursor.SelectionType.WordUnderCursor)
             word = cursor.selectedText()
-            if word and SpellHighlighter._WORD_RE.fullmatch(word) and word.lower() not in self._spell:
-                first = menu.actions()[0] if menu.actions() else None
+            word_flagged = bool(
+                word
+                and SpellHighlighter._WORD_RE.fullmatch(word)
+                and word.lower() not in self._spell
+            )
+            if word_flagged:
                 suggestions = self._spell.candidates(word.lower()) or set()
                 # Drop the word itself; keep a handful of the closest matches.
                 picks = [s for s in suggestions if s != word.lower()][:5]
-                new_actions = []
                 if picks:
                     for suggestion in picks:
                         act = QAction(suggestion, menu)
                         act.triggered.connect(
                             lambda _=False, w=suggestion, c=QTextCursor(cursor): self._replace_word(c, w)
                         )
-                        new_actions.append(act)
+                        spell_actions.append(act)
                 else:
                     empty = QAction("(no suggestions)", menu)
                     empty.setEnabled(False)
-                    new_actions.append(empty)
-                menu.insertActions(first, new_actions)
+                    spell_actions.append(empty)
+
+            # Add-to-dictionary.  With a selection, add every flagged word in it
+            # at once (great for a whole note after Ctrl+A); otherwise add just
+            # the single word under the cursor.
+            flagged_sel = self._flagged_words_in(sel.selectedText()) if has_sel else []
+            if flagged_sel:
+                n = len(flagged_sel)
+                label = (
+                    f"Add “{flagged_sel[0]}” to dictionary" if n == 1
+                    else f"Add {n} flagged words to dictionary"
+                )
+                bulk = QAction(label, menu)
+                bulk.triggered.connect(
+                    lambda _=False, ws=list(flagged_sel): self._add_words_to_dictionary(ws)
+                )
+                spell_actions.append(bulk)
+            elif word_flagged:
+                add_one = QAction(f"Add “{word}” to dictionary", menu)
+                add_one.triggered.connect(
+                    lambda _=False, w=word: self._add_words_to_dictionary([w])
+                )
+                spell_actions.append(add_one)
+
+            if spell_actions:
+                menu.insertActions(first, spell_actions)
                 menu.insertSeparator(first)
         menu.exec(self.editor.viewport().mapToGlobal(pos))
 
@@ -1467,6 +2944,42 @@ class MoonScribe(QMainWindow):
         if cursor.selectedText()[:1].isupper():
             replacement = replacement[:1].upper() + replacement[1:]
         cursor.insertText(replacement)
+
+    def _flagged_words_in(self, text):
+        """Unique flagged (unknown) words in `text`, in first-seen order.
+
+        Keeps each word's original casing for display; de-dupes case-insensitively.
+        """
+        if self._spell is None:
+            return []
+        seen = set()
+        out = []
+        for match in SpellHighlighter._WORD_RE.finditer(text):
+            word = match.group()
+            if len(word) < 2:
+                continue
+            low = word.lower()
+            if low in seen or low in self._spell:
+                continue
+            seen.add(low)
+            out.append(word)
+        return out
+
+    def _add_words_to_dictionary(self, words):
+        """Teach the checker these words and remember them across launches."""
+        if self._spell is None:
+            return
+        added = False
+        for word in words:
+            low = word.lower()
+            if low and low not in self._custom_words:
+                self._custom_words.add(low)
+                self._spell.word_frequency.add(low)
+                added = True
+        if added:
+            self._settings.setValue("spell/custom_words", sorted(self._custom_words))
+            for highlighter in self._highlighters:  # clear the red underlines
+                highlighter.rehighlight()
 
     def _show_about(self):
         """A friendly, theme-matched Help box — the MoonScribe-specific tips a
@@ -1576,8 +3089,9 @@ class MoonScribe(QMainWindow):
         self.addToolBar(toolbar)
         self._format_toolbar = toolbar  # used to size the window so it never overflows
 
-        self.font_box = FontPickerComboBox(self._fav_fonts, self._recent_fonts)
+        self.font_box = FontChooser(self)
         self.font_box.fontSelected.connect(self._on_font_selected)
+        self.font_box.favoriteToggled.connect(self._on_font_favorite_toggled)
         toolbar.addWidget(self.font_box)
 
         self.fav_btn = self._tool_button("Add to favorites", self._toggle_favorite)
@@ -1640,6 +3154,7 @@ class MoonScribe(QMainWindow):
         self.highlight_btn = self._make_color_button(
             "\N{LOWER LEFT PENCIL}", "Highlight color", self._apply_highlight_color,
             self._set_highlight_color, self._choose_highlight_color,
+            on_clear=self._clear_highlight, clear_label="No highlight",
         )
         toolbar.addWidget(self.text_color_btn)
         toolbar.addWidget(self.highlight_btn)
@@ -2045,12 +3560,46 @@ class MoonScribe(QMainWindow):
         editor.setTextCursor(cursor)
         editor.setFocus()
 
+    def _set_column_color(self):
+        """Let the user colour the dividers of the columns block they're in.
+
+        The chosen colour is stored on the note's table (so it saves with the
+        note) and is exempt from theme-recolouring — it stays the user's colour.
+        """
+        editor = self.editor
+        if editor is None:
+            return
+        table = editor.textCursor().currentTable()
+        if table is None:
+            QMessageBox.information(
+                self, "Column color",
+                "Put your cursor inside a columns block first, then pick a "
+                "colour for its dividers.",
+            )
+            return
+        current = table.format().borderBrush().color()
+        if not current.isValid():
+            current = QColor(THEMES[self._current_theme]["glyph_fg"])
+        color = ColorPickerDialog.get_color(
+            self, "Column color", THEMES[self._current_theme],
+            current, COLOR_PALETTE, self._recent_colors,
+        )
+        if not color.isValid():
+            return
+        self._record_recent_color(color)
+        fmt = table.format()
+        fmt.setBorderBrush(QBrush(color))
+        table.setFormat(fmt)
+        editor.document().setModified(True)
+        editor.setFocus()
+
     def _refresh_column_borders(self, color):
-        """Recolour existing column dividers to match the current theme.
+        """Recolour theme-default column dividers to match the current theme.
 
         The divider colour is stored in each note's table, so switching themes
-        wouldn't update it on its own — this repaints every column block across
-        the open tabs to the new theme's glyph colour.
+        wouldn't update it on its own — this repaints column blocks across the
+        open tabs to the new theme's glyph colour.  Dividers the user has given
+        their own colour (via "Column color…") are left untouched.
         """
         tint = QColor(color)
         tint.setAlpha(200)
@@ -2058,6 +3607,9 @@ class MoonScribe(QMainWindow):
         for editor in self._all_editors():
             for frame in editor.document().rootFrame().childFrames():
                 if isinstance(frame, QTextTable):
+                    cur = frame.format().borderBrush().color()
+                    if (cur.red(), cur.green(), cur.blue()) not in _THEME_GLYPH_RGBS:
+                        continue  # a user-chosen colour — keep it
                     fmt = frame.format()
                     fmt.setBorderBrush(brush)
                     frame.setFormat(fmt)
@@ -2071,7 +3623,7 @@ class MoonScribe(QMainWindow):
     def _restore_last_font(self):
         """Resume typing in the font used at the end of the last session."""
         family = self._last_font
-        if not family or family not in self.font_box._all_families:
+        if not family or family not in self.font_box._families:
             return
         self.font_box.set_current_family(family)
         self._apply_family(family)
@@ -2114,6 +3666,12 @@ class MoonScribe(QMainWindow):
         self._update_fav_button()
         self._save_font_prefs()
 
+    def _on_font_favorite_toggled(self, family, is_fav):
+        """A star was clicked inside the dropdown — the combo already updated the
+        shared favorites list; just persist it and refresh the toolbar ★."""
+        self._save_font_prefs()
+        self._update_fav_button()
+
     def _update_fav_button(self):
         family = self.font_box.current_family()
         is_fav = family in self._fav_fonts
@@ -2124,6 +3682,17 @@ class MoonScribe(QMainWindow):
         self._settings.setValue("fonts/favorites", self._fav_fonts)
         self._settings.setValue("fonts/recent", self._recent_fonts)
         self._settings.setValue("fonts/last", self._last_font)
+        self._settings.setValue("fonts/collections", json.dumps(self._font_collections))
+
+    def _load_custom_fonts(self):
+        """Register any fonts the user has imported, so they're available again."""
+        try:
+            folder = _custom_fonts_dir()
+            for name in os.listdir(folder):
+                if name.lower().endswith((".ttf", ".otf", ".ttc")):
+                    QFontDatabase.addApplicationFont(os.path.join(folder, name))
+        except OSError:
+            pass
 
     def _apply_size(self, text):
         try:
@@ -2161,10 +3730,12 @@ class MoonScribe(QMainWindow):
             if self.editor.document().isEmpty():
                 self.editor.document().setDefaultFont(self._base_font)
 
-    def _make_color_button(self, glyph, label, on_click, on_set, on_choose):
+    def _make_color_button(self, glyph, label, on_click, on_set, on_choose,
+                           on_clear=None, clear_label="Clear"):
         """A colour button: main click re-applies the last colour; the ▾ opens a
         palette of swatches (plus "More…" for the full picker). A swatch bar
-        under the glyph shows the loaded colour."""
+        under the glyph shows the loaded colour.  When on_clear is given, the
+        menu also offers a "remove colour" item (used by Highlight)."""
         btn = QToolButton()
         btn.setAutoRaise(True)
         btn.setFixedSize(48, 34)
@@ -2175,10 +3746,39 @@ class MoonScribe(QMainWindow):
 
         menu = QMenu(btn)
         palette = QWidget()
-        grid = QGridLayout(palette)
-        grid.setContentsMargins(8, 8, 8, 6)
+        pbox = QVBoxLayout(palette)
+        pbox.setContentsMargins(8, 8, 8, 6)
+        pbox.setSpacing(5)
+
+        # "None" swatch (a box with a slash) — same size as the others, used to
+        # remove a highlight.  Only shown when the button supports clearing.
+        if on_clear is not None:
+            none_row = QHBoxLayout()
+            none_row.setContentsMargins(0, 0, 0, 0)
+            none_row.setSpacing(4)
+            none_btn = QToolButton()
+            none_btn.setFixedSize(20, 20)
+            none_btn.setToolTip(clear_label)
+            none_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            none_btn.setIcon(self._none_swatch_icon())
+            none_btn.setIconSize(QSize(20, 20))
+            none_btn.setStyleSheet(
+                "QToolButton { background: #2b2b33;"
+                " border: 1px solid rgba(130,130,130,0.6); border-radius: 4px; }"
+                "QToolButton:hover { border: 2px solid #aaaaaa; }"
+            )
+            none_btn.clicked.connect(
+                lambda _=False, m=menu: (on_clear(), m.hide())
+            )
+            none_row.addWidget(none_btn)
+            none_row.addStretch(1)
+            pbox.addLayout(none_row)
+
+        grid_host = QWidget()
+        grid = QGridLayout(grid_host)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(4)
-        cols = 6
+        cols = COLOR_PALETTE_COLS
         for i, hexc in enumerate(COLOR_PALETTE):
             swatch = QToolButton()
             swatch.setFixedSize(20, 20)
@@ -2193,11 +3793,13 @@ class MoonScribe(QMainWindow):
                 lambda _=False, c=hexc, m=menu: (on_set(QColor(c)), m.hide())
             )
             grid.addWidget(swatch, i // cols, i % cols)
+        pbox.addWidget(grid_host)
+
         swatches = QWidgetAction(menu)
         swatches.setDefaultWidget(palette)
         menu.addAction(swatches)
         menu.addSeparator()
-        menu.addAction("More colours…").triggered.connect(lambda: on_choose())
+        menu.addAction("Color wheel…").triggered.connect(lambda: on_choose())
 
         btn.setMenu(menu)
         btn.clicked.connect(on_click)
@@ -2235,8 +3837,35 @@ class MoonScribe(QMainWindow):
         fg = THEMES[self._current_theme]["chrome_fg"]
         btn.setIcon(self._color_icon(btn._glyph, fg, btn._swatch_color))
 
+    def _none_swatch_icon(self, size=20):
+        """A light diagonal slash (the 'no colour' mark) on a dark box."""
+        scale = 2
+        pm = QPixmap(size * scale, size * scale)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#e6e6e6"))
+        pen.setWidth(2 * scale)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        m = 3 * scale
+        p.drawLine(m, size * scale - m, size * scale - m, m)  # bottom-left → top-right
+        p.end()
+        return QIcon(pm)
+
+    def _record_recent_color(self, color):
+        """Remember a colour at the front of the shared recent list (deduped)."""
+        hexc = color.name().upper()
+        recents = self._recent_colors
+        if hexc in recents:
+            recents.remove(hexc)
+        recents.insert(0, hexc)
+        del recents[16:]
+        self._settings.setValue("colors/recent", recents)
+
     def _set_text_color(self, color):
         self._last_text_color = color
+        self._record_recent_color(color)
         self.text_color_btn._swatch_color = color.name()
         self._refresh_color_button(self.text_color_btn)
         fmt = QTextCharFormat()
@@ -2254,16 +3883,26 @@ class MoonScribe(QMainWindow):
 
     def _choose_text_color(self):
         initial = self._last_text_color or QColor(Qt.GlobalColor.black)
-        color = QColorDialog.getColor(initial, self, "Text color")
+        color = ColorPickerDialog.get_color(
+            self, "Text color", THEMES[self._current_theme],
+            initial, COLOR_PALETTE, self._recent_colors,
+        )
         if color.isValid():
             self._set_text_color(color)
 
     def _set_highlight_color(self, color):
         self._last_highlight_color = color
+        self._record_recent_color(color)
         self.highlight_btn._swatch_color = color.name()
         self._refresh_color_button(self.highlight_btn)
         fmt = QTextCharFormat()
         fmt.setBackground(color)
+        self._merge_format(fmt)
+
+    def _clear_highlight(self):
+        """Remove any highlight from the selection (back to no highlight)."""
+        fmt = QTextCharFormat()
+        fmt.setBackground(QBrush(Qt.BrushStyle.NoBrush))
         self._merge_format(fmt)
 
     def _apply_highlight_color(self):
@@ -2276,7 +3915,10 @@ class MoonScribe(QMainWindow):
 
     def _choose_highlight_color(self):
         initial = self._last_highlight_color or QColor(Qt.GlobalColor.yellow)
-        color = QColorDialog.getColor(initial, self, "Highlight color")
+        color = ColorPickerDialog.get_color(
+            self, "Highlight color", THEMES[self._current_theme],
+            initial, COLOR_PALETTE, self._recent_colors,
+        )
         if color.isValid():
             self._set_highlight_color(color)
 
@@ -2349,6 +3991,7 @@ class MoonScribe(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         row.addWidget(scroll, 1)
+        self._emoji_scroll = scroll  # kept so inserts don't jolt its scroll pos
 
         emoji_toolbar.addWidget(container)
         self._rebuild_recent_emojis()
@@ -2376,6 +4019,14 @@ class MoonScribe(QMainWindow):
         self._rebuild_recent_emojis()
 
     def _rebuild_recent_emojis(self):
+        # Rebuilding the left "recently used" cluster relayouts the whole emoji
+        # row, which otherwise snaps the full strip's horizontal scroll back
+        # toward the start — so a click on a far-right emoji would jolt you away
+        # from where you were browsing.  Remember the scroll position and put it
+        # back once the relayout settles.
+        bar = self._emoji_scroll.horizontalScrollBar() if hasattr(self, "_emoji_scroll") else None
+        keep = bar.value() if bar is not None else 0
+
         layout = self._recent_emoji_layout
         while layout.count():
             widget = layout.takeAt(0).widget()
@@ -2386,6 +4037,11 @@ class MoonScribe(QMainWindow):
         has_recent = bool(self._recent_emojis)
         self._recent_emoji_widget.setVisible(has_recent)
         self._emoji_divider.setVisible(has_recent)
+
+        if bar is not None:
+            # Defer: the row relayout (and deleteLater of old buttons) finishes
+            # on the next loop, so restore after that to make it stick.
+            QTimer.singleShot(0, lambda b=bar, v=keep: b.setValue(v))
 
     def _insert_text(self, text):
         self.editor.insertPlainText(text)
@@ -2895,11 +4551,19 @@ class MoonScribe(QMainWindow):
 
         self._apply_editor_appearance(theme)
         self._refresh_icons(theme["chrome_fg"])
-        self._refresh_close_buttons(theme["chrome_fg"])
+        if hasattr(self, "_tab_strip"):
+            # A divider under the tab strip, in the theme's panel-line colour.
+            self._tab_strip.setStyleSheet(
+                "#tabStrip { background: transparent;"
+                f" border-bottom: 1px solid {panel_line}; }}"
+            )
+            self._rebuild_tabs()  # restyle chips + close icons for the new theme
         self._refresh_glyph_chevron()
         if hasattr(self, "text_color_btn"):
             self._refresh_color_button(self.text_color_btn)
             self._refresh_color_button(self.highlight_btn)
+        if hasattr(self, "font_box"):
+            self.font_box.refresh_theme()
         self._refresh_column_borders(theme["glyph_fg"])
 
         # Keep the toolbar dropdown and Format-menu radio in sync with the choice.

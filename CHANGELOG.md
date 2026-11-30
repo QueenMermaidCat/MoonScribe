@@ -4,6 +4,38 @@ All notable changes to MoonScribe are recorded here. 🌙
 
 The newest version is always at the top.
 
+## v1.5.0 — 2026-11-29
+
+A big, cozy update — all about fonts, color, and keeping your notes organized. 🌙
+
+### Added
+- **A brand-new font chooser.** Click the font name to open a roomy panel where you
+  can **search** your fonts, see each one previewed in its own style, and **star your
+  favorites** right from the list. Group fonts into your own **Collections** (make,
+  rename, delete them — right-click a font to add it), filter to just **Favorites**,
+  **Recent**, or **Monospace**, and even **add your own font files** (.ttf/.otf) so
+  they show up alongside the rest.
+- **Holiday & seasonal emojis.** A cheerful new set — Christmas, winter, Hanukkah &
+  Diwali, New Year, Halloween, Thanksgiving, and spring.
+- **Add lots of words to the dictionary at once.** Select some text (or your whole
+  note), right-click, and add all the flagged words to your spellcheck dictionary in
+  one go — lovely for all those game and world names.
+- **Column colors.** Right-click inside a columns block (or use Format → Columns →
+  Column color…) to pick the color of its dividers. Your choice saves with the note.
+- **A prettier color panel.** The text and highlight panels now open with more colors
+  up front, plus a **color wheel** for picking any shade, a hex box, and your
+  **recent colors**. Highlight also has a **No highlight** option to clear it.
+
+### Changed
+- **Tabs now wrap onto rows.** When you have lots of tabs, they stack onto multiple
+  rows instead of running off the side, so you can see them all at once.
+- **Rename a saved tab.** Renaming a tab that's saved to a file now renames the file
+  too, so the name and file stay in step.
+
+### Fixed
+- **The emoji bar no longer jumps back to the start.** Picking an emoji used to bounce
+  the strip back to the beginning — now it stays right where you were scrolling.
+
 ## v1.4.2 — 2026-11-27
 
 ### Fixed
